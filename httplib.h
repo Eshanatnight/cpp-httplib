@@ -391,6 +391,9 @@ using socklen_t = int;
 #undef _res // Undefine _res macro to avoid conflicts with user code (#2278)
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
+#ifdef HTTPLIB_USE_IO_URING
+#include <liburing.h>
+#endif
 #endif
 #include <csignal>
 #include <netinet/tcp.h>
@@ -4155,6 +4158,49 @@ private:
   PollerWaker waker_; // always armed
   std::vector<struct epoll_event> events_;
 };
+
+#ifdef HTTPLIB_USE_IO_URING
+// io_uring with one-shot IORING_OP_POLL_ADD. Waits in O(ready) instead of
+// O(armed).
+class IoUringPoller final : public Poller {
+public:
+  // nullptr when the ring or waker cannot be created.
+  static std::unique_ptr<Poller> create();
+  ~IoUringPoller() override;
+
+  bool arm(socket_t fd, Token token) override;
+  void disarm(socket_t fd) override;
+  bool wait(int timeout_ms, std::vector<Token> &ready) override;
+  void wake() noexcept override { waker_.wake(); }
+
+private:
+  struct Entry {
+    socket_t fd;
+    Token token;
+    bool submitted;
+  };
+
+  IoUringPoller() = default;
+  struct io_uring_sqe *acquire_sqe();
+  bool queue_waker();
+  bool flush_pending();
+  int submit_ring();
+  bool drain_cqes(std::vector<Token> &ready);
+
+  static constexpr unsigned kQueueDepth = 256;
+  static constexpr uint64_t kInternalId = 0;
+  static constexpr uint64_t kWakerId = 1;
+
+  struct io_uring ring_{};
+  bool ring_initialized_ = false;
+  PollerWaker waker_;
+  bool waker_armed_ = false;
+  uint64_t next_id_ = 2;
+  std::unordered_map<socket_t, uint64_t> armed_by_fd_;
+  std::unordered_map<uint64_t, Entry> entries_;
+  std::vector<uint64_t> pending_arms_;
+};
+#endif
 #endif
 
 #ifdef CPPHTTPLIB_KQUEUE_POLLER
@@ -8443,6 +8489,180 @@ inline bool EpollPoller::wait(int timeout_ms, std::vector<Token> &ready) {
   }
   return woken;
 }
+
+#ifdef HTTPLIB_USE_IO_URING
+inline std::unique_ptr<Poller> IoUringPoller::create() {
+  std::unique_ptr<IoUringPoller> poller(new IoUringPoller());
+  if (!poller->waker_.open()) { return nullptr; }
+  if (io_uring_queue_init(kQueueDepth, &poller->ring_, 0) != 0) {
+    return nullptr;
+  }
+  poller->ring_initialized_ = true;
+  return std::unique_ptr<Poller>(poller.release());
+}
+
+inline IoUringPoller::~IoUringPoller() {
+  if (ring_initialized_) { io_uring_queue_exit(&ring_); }
+}
+
+inline int IoUringPoller::submit_ring() {
+  for (;;) {
+    auto ret = io_uring_submit(&ring_);
+    if (ret == -EINTR) { continue; }
+    return ret;
+  }
+}
+
+inline struct io_uring_sqe *IoUringPoller::acquire_sqe() {
+  auto *sqe = io_uring_get_sqe(&ring_);
+  if (sqe) { return sqe; }
+  if (submit_ring() < 0) { return nullptr; }
+  return io_uring_get_sqe(&ring_);
+}
+
+inline bool IoUringPoller::queue_waker() {
+  if (waker_armed_) { return true; }
+  auto *sqe = acquire_sqe();
+  if (!sqe) { return false; }
+  io_uring_prep_poll_add(sqe, waker_.fd(), POLLIN);
+  sqe->user_data = static_cast<__u64>(kWakerId);
+  waker_armed_ = true;
+  return true;
+}
+
+inline bool IoUringPoller::flush_pending() {
+  for (size_t i = 0; i < pending_arms_.size(); i++) {
+    auto id = pending_arms_[i];
+    auto it = entries_.find(id);
+    if (it == entries_.end() || it->second.submitted) { continue; }
+    auto *sqe = acquire_sqe();
+    if (!sqe) {
+      pending_arms_.erase(
+          pending_arms_.begin(),
+          pending_arms_.begin() +
+              static_cast<std::vector<uint64_t>::difference_type>(i));
+      return false;
+    }
+    io_uring_prep_poll_add(sqe, it->second.fd,
+                           static_cast<unsigned>(POLLIN | POLLHUP | POLLERR));
+    sqe->user_data = static_cast<__u64>(id);
+    it->second.submitted = true;
+  }
+  pending_arms_.clear();
+  return true;
+}
+
+inline bool IoUringPoller::drain_cqes(std::vector<Token> &ready) {
+  auto woken = false;
+  unsigned head = 0;
+  unsigned count = 0;
+  struct io_uring_cqe *cqe = nullptr;
+  io_uring_for_each_cqe(&ring_, head, cqe) {
+    count++;
+    auto id = static_cast<uint64_t>(cqe->user_data);
+    if (id == kWakerId) {
+      waker_armed_ = false;
+      woken = true;
+      waker_.drain();
+      continue;
+    }
+    auto it = entries_.find(id);
+    if (it == entries_.end()) { continue; }
+    auto fd = it->second.fd;
+    auto token = it->second.token;
+    entries_.erase(it);
+    armed_by_fd_.erase(fd);
+    ready.push_back(token);
+  }
+  if (count > 0) { io_uring_cq_advance(&ring_, count); }
+  return woken;
+}
+
+inline bool IoUringPoller::arm(socket_t fd, Token token) {
+  assert(armed_by_fd_.find(fd) == armed_by_fd_.end());
+  auto id = next_id_++;
+  armed_by_fd_[fd] = id;
+  entries_[id] = Entry{fd, token, false};
+  pending_arms_.push_back(id);
+  return true;
+}
+
+inline void IoUringPoller::disarm(socket_t fd) {
+  auto it = armed_by_fd_.find(fd);
+  if (it == armed_by_fd_.end()) { return; }
+  auto id = it->second;
+  armed_by_fd_.erase(it);
+
+  auto eit = entries_.find(id);
+  if (eit == entries_.end()) { return; }
+  auto submitted = eit->second.submitted;
+  entries_.erase(eit);
+
+  if (!submitted) { return; }
+  auto *sqe = acquire_sqe();
+  if (!sqe) { return; }
+  io_uring_prep_rw(IORING_OP_POLL_REMOVE, sqe, -1, nullptr, 0, 0);
+  sqe->addr = static_cast<__u64>(id);
+  sqe->user_data = static_cast<__u64>(kInternalId);
+  submit_ring();
+}
+
+inline bool IoUringPoller::wait(int timeout_ms, std::vector<Token> &ready) {
+  using Clock = std::chrono::steady_clock;
+  ready.clear();
+
+  auto has_deadline = timeout_ms > 0;
+  auto deadline = has_deadline
+                      ? Clock::now() + std::chrono::milliseconds(timeout_ms)
+                      : (Clock::time_point::max)();
+  auto woken = false;
+
+  for (;;) {
+    if (!queue_waker()) { return woken; }
+    if (!flush_pending()) { return woken; }
+
+    if (timeout_ms == 0) {
+      submit_ring();
+      return drain_cqes(ready) || woken;
+    }
+
+    // Submit pending operations and drain already-ready completions (including
+    // cancelled ones from disarm()) before sleeping.
+    if (submit_ring() < 0) { return woken; }
+    woken = drain_cqes(ready) || woken;
+    if (woken || !ready.empty()) { return woken; }
+
+    int ret = 0;
+    struct io_uring_cqe *cqe = nullptr;
+    if (timeout_ms < 0) {
+      ret = io_uring_wait_cqe(&ring_, &cqe);
+    } else {
+      auto now = Clock::now();
+      if (now >= deadline) { return false; }
+      auto remaining_ms =
+          std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now)
+              .count();
+      if (deadline - now > std::chrono::milliseconds(remaining_ms)) {
+        remaining_ms++;
+      }
+      struct __kernel_timespec ts;
+      ts.tv_sec = remaining_ms / 1000;
+      ts.tv_nsec = (remaining_ms % 1000) * 1000000LL;
+      ret = io_uring_wait_cqe_timeout(&ring_, &cqe, &ts);
+    }
+
+    if (ret == -EINTR) { continue; }
+    if (ret == -ETIME) {
+      woken = drain_cqes(ready) || woken;
+      return woken;
+    }
+    if (ret < 0) { return woken; }
+
+    woken = drain_cqes(ready) || woken;
+    if (woken || !ready.empty()) { return woken; }
+  }
+}
+#endif
 #endif
 
 #ifdef CPPHTTPLIB_KQUEUE_POLLER
@@ -8507,6 +8727,10 @@ inline bool KqueuePoller::wait(int timeout_ms, std::vector<Token> &ready) {
 
 inline std::unique_ptr<Poller> make_poller() {
 #if defined(__linux__)
+#ifdef HTTPLIB_USE_IO_URING
+  auto io_uring_poller = IoUringPoller::create();
+  if (io_uring_poller) { return io_uring_poller; }
+#endif
   auto poller = EpollPoller::create();
   if (poller) { return poller; }
 #elif defined(CPPHTTPLIB_KQUEUE_POLLER)
