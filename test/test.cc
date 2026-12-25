@@ -37159,6 +37159,9 @@ std::vector<PollerBackend> poller_backends() {
       {"poll", &detail::PollPoller::create},
 #ifdef __linux__
       {"epoll", &detail::EpollPoller::create},
+#ifdef HTTPLIB_USE_IO_URING
+      {"io_uring", &detail::IoUringPoller::create},
+#endif
 #endif
 #ifdef CPPHTTPLIB_KQUEUE_POLLER
       {"kqueue", &detail::KqueuePoller::create},
@@ -37241,6 +37244,34 @@ TEST_P(PollerTest, DisarmedDescriptorIsNotDelivered) {
   poller_->disarm(sp.reader());
   poller_->disarm(sp.reader()); // disarming twice is harmless
   sp.make_readable();
+  EXPECT_EQ(Tokens{}, wait_for(0));
+}
+
+TEST_P(PollerTest, DisarmBeforeTimeoutWaitDoesNotShortCircuit) {
+  TestSocketPair s0, s1;
+  ASSERT_TRUE(s0.ok() && s1.ok());
+  ASSERT_TRUE(poller_->arm(s0.reader(), 1));
+  ASSERT_TRUE(poller_->arm(s1.reader(), 2));
+  EXPECT_EQ(Tokens{}, wait_for(0)); // ensures backends submit armed descriptors
+
+  poller_->disarm(s0.reader());
+  auto start = std::chrono::steady_clock::now();
+  EXPECT_EQ(Tokens{}, wait_for(30));
+  auto elapsed = std::chrono::steady_clock::now() - start;
+  EXPECT_GE(elapsed, std::chrono::milliseconds(25));
+  EXPECT_LT(elapsed, std::chrono::seconds(1));
+}
+
+TEST_P(PollerTest, DisarmAndRearmWithNewTokenDeliversNewToken) {
+  TestSocketPair sp;
+  ASSERT_TRUE(sp.ok());
+  ASSERT_TRUE(poller_->arm(sp.reader(), 10));
+  EXPECT_EQ(Tokens{}, wait_for(0)); // ensures backends submit the first arm
+
+  poller_->disarm(sp.reader());
+  ASSERT_TRUE(poller_->arm(sp.reader(), 20));
+  sp.make_readable();
+  EXPECT_EQ(Tokens{20}, wait_for(1000));
   EXPECT_EQ(Tokens{}, wait_for(0));
 }
 

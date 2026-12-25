@@ -16,6 +16,7 @@
 	* HTTPLIB_REQUIRE_ZSTD (default off)
 	* HTTPLIB_DISABLE_MACOSX_AUTOMATIC_ROOT_CERTIFICATES (default off)
 	* HTTPLIB_USE_NON_BLOCKING_GETADDRINFO (default on when supported)
+	* HTTPLIB_USE_IO_URING (default off, Linux only)
 	* HTTPLIB_COMPILE (default off)
 	* HTTPLIB_INSTALL (default on)
 	* HTTPLIB_SHARED (default off) builds as a shared library (if HTTPLIB_COMPILE is ON)
@@ -59,6 +60,7 @@
 	* HTTPLIB_IS_USING_ZSTD - a bool for if ZSTD support is enabled.
 	* HTTPLIB_IS_USING_MACOSX_AUTOMATIC_ROOT_CERTIFICATES - a bool for if support of loading system certs from the Apple Keychain is enabled.
 	* HTTPLIB_IS_USING_NON_BLOCKING_GETADDRINFO - a bool for if nonblocking getaddrinfo is enabled.
+	* HTTPLIB_IS_USING_IO_URING - a bool for if io_uring polling support is enabled.
 	* HTTPLIB_IS_COMPILED - a bool for if the library is compiled, or otherwise header-only.
 	* HTTPLIB_INCLUDE_DIR - the root path to httplib's header (e.g. /usr/include).
 	* HTTPLIB_LIBRARY - the full path to the library if compiled (e.g. /usr/lib/libhttplib.so).
@@ -119,6 +121,7 @@ option(HTTPLIB_REQUIRE_BROTLI "Requires Brotli to be found & linked, or fails bu
 option(HTTPLIB_USE_BROTLI_IF_AVAILABLE "Uses Brotli (if available) to enable Brotli decompression support." ON)
 option(HTTPLIB_DISABLE_MACOSX_AUTOMATIC_ROOT_CERTIFICATES "Disable loading system certs from the Apple Keychain on macOS." OFF)
 option(HTTPLIB_USE_NON_BLOCKING_GETADDRINFO "Enables the non-blocking alternatives for getaddrinfo." ON)
+option(HTTPLIB_USE_IO_URING "Use io_uring as the polling backend on Linux." OFF)
 option(HTTPLIB_REQUIRE_ZSTD "Requires ZSTD to be found & linked, or fails build." OFF)
 option(HTTPLIB_USE_ZSTD_IF_AVAILABLE "Uses ZSTD (if available) to enable zstd support." ON)
 # C++20 modules support requires CMake 3.28 or later
@@ -197,6 +200,79 @@ if(HTTPLIB_IS_USING_NON_BLOCKING_GETADDRINFO AND WIN32)
 	if(NOT HTTPLIB_HAVE_GETADDRINFOEXCANCEL)
 		set(HTTPLIB_IS_USING_NON_BLOCKING_GETADDRINFO FALSE)
 		message(WARNING "GetAddrInfoExCancel is unavailable; disabling non-blocking getaddrinfo.")
+	endif()
+endif()
+set(HTTPLIB_IS_USING_IO_URING FALSE)
+if(HTTPLIB_USE_IO_URING)
+	if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+		find_package(PkgConfig QUIET)
+		if(PKG_CONFIG_FOUND)
+			pkg_check_modules(liburing QUIET IMPORTED_TARGET liburing)
+			if(TARGET PkgConfig::liburing)
+				add_library(liburing::liburing ALIAS PkgConfig::liburing)
+				set(HTTPLIB_IS_USING_IO_URING TRUE)
+			endif()
+		endif()
+		if(NOT HTTPLIB_IS_USING_IO_URING)
+			find_path(LIBURING_INCLUDE_DIR liburing.h)
+			find_library(LIBURING_LIBRARY uring)
+			if(LIBURING_INCLUDE_DIR AND LIBURING_LIBRARY)
+				add_library(liburing::liburing UNKNOWN IMPORTED)
+				set_target_properties(liburing::liburing PROPERTIES
+					IMPORTED_LOCATION "${LIBURING_LIBRARY}"
+					INTERFACE_INCLUDE_DIRECTORIES "${LIBURING_INCLUDE_DIR}"
+				)
+				set(HTTPLIB_IS_USING_IO_URING TRUE)
+			else()
+				include(FetchContent)
+				message(STATUS "liburing not found locally; fetching with FetchContent.")
+				if(POLICY CMP0135)
+					cmake_policy(SET CMP0135 NEW)
+				endif()
+				cmake_policy(PUSH)
+				if(POLICY CMP0169)
+					cmake_policy(SET CMP0169 OLD)
+				endif()
+				FetchContent_Declare(
+					liburing
+					URL https://github.com/axboe/liburing/archive/refs/tags/liburing-2.15.tar.gz
+				)
+				FetchContent_GetProperties(liburing)
+				if(NOT liburing_POPULATED)
+					FetchContent_Populate(liburing)
+				endif()
+				cmake_policy(POP)
+
+				set(LIBURING_INCLUDE_DIR "${liburing_SOURCE_DIR}/src/include")
+				set(LIBURING_LIBRARY "${liburing_SOURCE_DIR}/src/liburing.a")
+				if(NOT EXISTS "${LIBURING_LIBRARY}")
+					execute_process(
+						COMMAND "${liburing_SOURCE_DIR}/configure"
+						WORKING_DIRECTORY "${liburing_SOURCE_DIR}"
+						RESULT_VARIABLE _httplib_liburing_configure_result
+					)
+					if(NOT _httplib_liburing_configure_result EQUAL 0)
+						message(FATAL_ERROR "Failed to configure fetched liburing (exit ${_httplib_liburing_configure_result}).")
+					endif()
+					execute_process(
+						COMMAND make -C "${liburing_SOURCE_DIR}/src" liburing.a
+						RESULT_VARIABLE _httplib_liburing_build_result
+					)
+					if(NOT _httplib_liburing_build_result EQUAL 0)
+						message(FATAL_ERROR "Failed to build fetched liburing (exit ${_httplib_liburing_build_result}).")
+					endif()
+				endif()
+
+				add_library(liburing::liburing STATIC IMPORTED GLOBAL)
+				set_target_properties(liburing::liburing PROPERTIES
+					IMPORTED_LOCATION "${LIBURING_LIBRARY}"
+					INTERFACE_INCLUDE_DIRECTORIES "${LIBURING_INCLUDE_DIR}"
+				)
+				set(HTTPLIB_IS_USING_IO_URING TRUE)
+			endif()
+		endif()
+	else()
+		message(WARNING "HTTPLIB_USE_IO_URING is only supported on Linux; disabling.")
 	endif()
 endif()
 
@@ -396,6 +472,7 @@ target_link_libraries(${PROJECT_NAME} ${_INTERFACE_OR_PUBLIC}
 		$<$<BOOL:${HTTPLIB_IS_USING_OPENSSL}>:OpenSSL::Crypto>
 		$<$<BOOL:${HTTPLIB_IS_USING_WOLFSSL}>:wolfssl::wolfssl>
 		$<$<BOOL:${HTTPLIB_IS_USING_MBEDTLS}>:MbedTLS::mbedtls>
+		$<$<BOOL:${HTTPLIB_IS_USING_IO_URING}>:liburing::liburing>
 )
 
 # Set the definitions to enable optional features
@@ -409,6 +486,7 @@ target_compile_definitions(${PROJECT_NAME} ${_INTERFACE_OR_PUBLIC}
 	$<$<BOOL:${HTTPLIB_IS_USING_MBEDTLS}>:CPPHTTPLIB_MBEDTLS_SUPPORT>
 	$<$<AND:$<PLATFORM_ID:Darwin>,$<BOOL:${HTTPLIB_DISABLE_MACOSX_AUTOMATIC_ROOT_CERTIFICATES}>>:CPPHTTPLIB_DISABLE_MACOSX_AUTOMATIC_ROOT_CERTIFICATES>
 	$<$<BOOL:${HTTPLIB_IS_USING_NON_BLOCKING_GETADDRINFO}>:CPPHTTPLIB_USE_NON_BLOCKING_GETADDRINFO>
+	$<$<BOOL:${HTTPLIB_IS_USING_IO_URING}>:HTTPLIB_USE_IO_URING>
 )
 
 # CMake configuration files installation directory
